@@ -4,9 +4,11 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <NimBLEDevice.h>
 #include <vector>
 #include <ctype.h>
 #include <time.h>
+
 
 // ---------- SD card pins for Cardputer (SPI mode) ----------
 #define SD_SPI_SCK_PIN 40
@@ -57,8 +59,11 @@ enum MenuId {
   MENU_SETTINGS_APPEARANCE,
   MENU_SETTINGS_DATETIME,
   MENU_SETTINGS_SYNC,
-  MENU_SETTINGS_WIFI
+  MENU_SETTINGS_BT,
+  MENU_SETTINGS_WIFI,
+  MENU_SETTINGS_ABOUT
 };
+
 
 
 
@@ -112,6 +117,7 @@ enum ActionType {
   ACTION_BACKSPACE,
   ACTION_DELETE_FORWARD,
   ACTION_DELETE_WORD_BACK,
+  ACTION_DELETE_WORD_FORWARD,
   ACTION_MOVE_LEFT,
   ACTION_MOVE_RIGHT,
   ACTION_MOVE_UP,
@@ -119,8 +125,13 @@ enum ActionType {
   ACTION_WORD_LEFT,
   ACTION_WORD_RIGHT,
   ACTION_PAGE_UP,
-  ACTION_PAGE_DOWN
+  ACTION_PAGE_DOWN,
+  ACTION_HOME,
+  ACTION_END,
+  ACTION_DOC_HOME,
+  ACTION_DOC_END
 };
+
 
 struct KeyAction {
   ActionType type;
@@ -244,6 +255,7 @@ void computeCursorLineCol(int &outLine, int &outCol);
 void ensureCursorVisible();
 void handleKeyboard();
 void handleKeyRepeat();
+void handleBtKeyRepeat();
 void setLastAction(ActionType t, char ch = 0);
 void performLastAction();
 void setCursorAnchorMode(bool anchored);
@@ -254,15 +266,21 @@ void insertTab();
 void backspaceChar();
 void deleteForwardChar();
 void deleteWordBackwards();
+void deleteWordForwards();
 void moveCursorLeft();
 void moveCursorRight();
 void moveCursorUp();
 void moveCursorDown();
 void moveCursorWordLeft();
 void moveCursorWordRight();
+void moveCursorHome();
+void moveCursorEnd();
+void moveCursorDocHome();
+void moveCursorDocEnd();
 void scrollPageUp();
 void scrollPageDown();
 void drawEditor();
+
 void drawMenu();
 size_t clampCursorIndex(size_t idx);
 size_t colToIndexInLine(const VisualLine &line, int targetCol);
@@ -312,6 +330,11 @@ void openWiFiSetup();
 void handleWiFiSetupKeys(const Keyboard_Class::KeysState &ks);
 void drawWiFiSetup();
 
+// Bluetooth keyboard setup UI
+void openBluetoothKeyboardSetup();
+void handleBluetoothKeyboardSetupKeys(const Keyboard_Class::KeysState &ks);
+void drawBluetoothKeyboardSetup();
+
 // RTC
 void initRTC();
 void updateRTC();
@@ -335,10 +358,20 @@ void runFactoryReset();
 // Status message
 void showStatusMessage(const String &msg, unsigned long durationMs);
 
+// Bluetooth keyboard
+void initBluetoothKeyboard();
+void handleBluetoothInput();
+void btKeyboardStartScan();
+void btKeyboardDisconnect();
+
 // Date-time menu helpers
 void openDateTimeEditor();
 void handleDateTimeEditorKeys(const Keyboard_Class::KeysState &ks);
 void drawDateTimeEditor();
+
+// About screen
+void handleAboutScreenKeys(const Keyboard_Class::KeysState &ks);
+void drawAboutScreen();
 
 // ---------- Setup ----------
 
@@ -354,10 +387,11 @@ void setup() {
   ensureDefaultTemplates();
   loadTemplates();
   initRTC();
-
+  initBluetoothKeyboard();  // set up BLE stack for external keyboard (disabled by default)
 
   // Load default document if it exists
   loadFromFile();
+
 
   cursorIndex = textBuffer.length();  // start at end of file
   rebuildLayout();
@@ -374,7 +408,11 @@ void loop() {
   updateRTC();
   M5Cardputer.update();
   handleKeyboard();
-  handleKeyRepeat();
+  handleBluetoothInput();  // process queued chars from BT keyboard
+  handleKeyRepeat();       // built-in keyboard repeat
+  handleBtKeyRepeat();     // Bluetooth keyboard repeat
+
+
 
   unsigned long now = millis();
   if (idleAutosaveEnabled && bufferDirty && !savedAfterIdle && (now - lastKeyPressTime) >= idleAutosaveDelayMs) {
@@ -805,8 +843,7 @@ void createDocumentFromTemplateIndex(int idx) {
   String slug = "";
   for (int i = 0; i < tplName.length(); ++i) {
     char ch = tplName[i];
-    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-        (ch >= '0' && ch <= '9')) {
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
       // normalise to lowercase letters/numbers
       if (ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 'a';
       slug += ch;
@@ -831,7 +868,7 @@ void createDocumentFromTemplateIndex(int idx) {
   int dotPos = filename.lastIndexOf('.');
   if (dotPos > 0) {
     baseName = filename.substring(0, dotPos);
-    ext      = filename.substring(dotPos);
+    ext = filename.substring(dotPos);
   }
 
   // Prefix with template slug, e.g. "daily-journal-2025-11-29"
@@ -1412,12 +1449,12 @@ static void syncDocsInDir(const char *dirPath, const String &accessToken, bool &
     if (!f) break;
 
     if (!f.isDirectory()) {
-      String name  = String(f.name());
+      String name = String(f.name());
       String lower = name;
       lower.toLowerCase();
 
-      bool isTxt     = lower.endsWith(".txt");
-      bool isRtc     = (lower == "rtc.txt");
+      bool isTxt = lower.endsWith(".txt");
+      bool isRtc = (lower == "rtc.txt");
       bool isCfgRead = (lower == "config-readme.txt");
       bool isExcluded = isRtc || isCfgRead;
 
@@ -1462,17 +1499,17 @@ bool syncGoogleDrive() {
   // Remember current editor file so we can restore it afterwards
   String originalPath = currentFilePath;
 
-  bool allOk   = true;
+  bool allOk = true;
   int docCount = 0;
 
-  syncDocsInDir("/journal",          accessToken, allOk, docCount);
-  syncDocsInDir("/journal/daily",    accessToken, allOk, docCount);
-  syncDocsInDir("/journal/notes",    accessToken, allOk, docCount);
+  syncDocsInDir("/journal", accessToken, allOk, docCount);
+  syncDocsInDir("/journal/daily", accessToken, allOk, docCount);
+  syncDocsInDir("/journal/notes", accessToken, allOk, docCount);
   syncDocsInDir("/journal/meetings", accessToken, allOk, docCount);
   syncDocsInDir("/journal/projects", accessToken, allOk, docCount);
-  syncDocsInDir("/journal/travel",   accessToken, allOk, docCount);
-  syncDocsInDir("/journal/misc",     accessToken, allOk, docCount);
-  syncDocsInDir("/journal/archive",  accessToken, allOk, docCount);
+  syncDocsInDir("/journal/travel", accessToken, allOk, docCount);
+  syncDocsInDir("/journal/misc", accessToken, allOk, docCount);
+  syncDocsInDir("/journal/archive", accessToken, allOk, docCount);
 
   // Restore editor state path
   currentFilePath = originalPath;
@@ -1551,6 +1588,1022 @@ void runTimeSync() {
   disconnectWiFi();
   showStatusMessage("Time synced, WiFi off", 3000);
 }
+
+// ---------- Bluetooth keyboard (experimental, BLE HID host) ----------
+
+// State flags and metadata
+bool btKeyboardEnabled = false;
+bool btKeyboardConnected = false;
+String btKeyboardName = "";
+String btKeyboardLastError = "";
+
+// Simple state for the Bluetooth keyboard setup UI
+enum BtSetupState {
+  BT_STATE_IDLE,
+  BT_STATE_SCANNING,
+  BT_STATE_CONNECTED
+};
+
+BtSetupState btSetupState = BT_STATE_IDLE;
+
+// Layout for external Bluetooth keyboard
+enum BtKeyboardLayout {
+  BT_LAYOUT_US = 0,
+  BT_LAYOUT_UK = 1
+};
+
+// Default to UK layout for external keyboards
+BtKeyboardLayout btKeyboardLayout = BT_LAYOUT_UK;
+
+
+// List of devices found in the last scan for display
+const int BT_MAX_SCAN_DEVICES = 10;
+int btScanDeviceCount = 0;
+String btScanDeviceNames[BT_MAX_SCAN_DEVICES];
+bool btScanDeviceIsHid[BT_MAX_SCAN_DEVICES];
+
+
+// Internal BLE objects
+static NimBLEAdvertisedDevice *btKeyboardAdvDevice = nullptr;
+static NimBLEClient *btKeyboardClient = nullptr;
+static NimBLERemoteCharacteristic *btKeyboardReportChar = nullptr;
+static bool btInitDone = false;
+
+// Debug counters / status
+volatile uint32_t btReportCount = 0;  // how many HID notifications we've seen
+String btAuthDebug = "";              // security / auth status text
+
+
+
+// Last 8-byte HID report so we can detect newly-pressed keys
+static uint8_t btLastReport[8] = { 0 };
+
+// Simple tracking for BT key repeat
+bool btAnyKeyDown = false;
+unsigned long btKeyPressStartTime = 0;
+unsigned long btLastKeyActionTime = 0;
+bool btKeyHeld = false;
+
+// Simple ring buffer for characters generated from HID reports
+const int BT_KEY_QUEUE_SIZE = 64;
+volatile int btKeyHead = 0;
+volatile int btKeyTail = 0;
+char btKeyQueue[BT_KEY_QUEUE_SIZE];
+
+
+
+// Push a character into the queue (drop if full)
+void btQueuePushChar(char c) {
+  int next = (btKeyHead + 1) % BT_KEY_QUEUE_SIZE;
+  if (next == btKeyTail) {
+    // queue full, drop character
+    return;
+  }
+  btKeyQueue[btKeyHead] = c;
+  btKeyHead = next;
+}
+
+// Pop a character from the queue, returns false if empty
+bool btQueuePopChar(char &c) {
+  if (btKeyHead == btKeyTail) {
+    return false;
+  }
+  c = btKeyQueue[btKeyTail];
+  btKeyTail = (btKeyTail + 1) % BT_KEY_QUEUE_SIZE;
+  return true;
+}
+
+// Map HID usage ID + modifiers to a basic ASCII char or control code.
+// Returns 0 if we don't handle that key.
+char btHidKeyToAscii(uint8_t key, uint8_t mods) {
+  bool shift = (mods & 0x22) != 0;  // left or right shift bits
+  bool ctrl = (mods & 0x11) != 0;   // left or right Ctrl bits
+
+
+  // Letters A–Z (usage 0x04–0x1D)
+  if (key >= 0x04 && key <= 0x1D) {
+    char base = shift ? 'A' : 'a';
+    return base + (key - 0x04);
+  }
+
+  char base = 0;
+  char shifted = 0;
+
+  switch (key) {
+    // Number row 1–9, 0
+    case 0x1E:  // '1' / '!'
+      base = '1';
+      shifted = '!';
+      break;
+
+    case 0x1F:  // '2' / shift depends on layout
+      base = '2';
+      if (btKeyboardLayout == BT_LAYOUT_UK) {
+        shifted = '"';  // UK: Shift+2 = "
+      } else {
+        shifted = '@';  // US: Shift+2 = @
+      }
+      break;
+
+    case 0x20:  // '3' / shift depends on layout
+      base = '3';
+      if (btKeyboardLayout == BT_LAYOUT_UK) {
+        shifted = '£';  // UK: Shift+3 = £
+      } else {
+        shifted = '#';  // US: Shift+3 = #
+      }
+      break;
+
+    case 0x21:
+      base = '4';
+      shifted = '$';
+      break;
+    case 0x22:
+      base = '5';
+      shifted = '%';
+      break;
+    case 0x23:
+      base = '6';
+      shifted = '^';
+      break;
+    case 0x24:
+      base = '7';
+      shifted = '&';
+      break;
+    case 0x25:
+      base = '8';
+      shifted = '*';
+      break;
+    case 0x26:
+      base = '9';
+      shifted = '(';
+      break;
+    case 0x27:
+      base = '0';
+      shifted = ')';
+      break;
+
+    // Enter, backspace, tab, space
+    case 0x28:
+      base = '\n';
+      shifted = '\n';
+      break;
+
+    case 0x2A:  // backspace
+      if (ctrl) {
+        // Ctrl+Backspace -> delete previous word (handled as 0x15 in editor)
+        return 0x15;
+      }
+      base = '\b';
+      shifted = '\b';
+      break;
+
+    case 0x2B:
+      base = '\t';
+      shifted = '\t';
+      break;
+
+    case 0x2C:
+      base = ' ';
+      shifted = ' ';
+      break;
+
+
+    // Symbols on main section
+    case 0x2D:
+      base = '-';
+      shifted = '_';
+      break;
+    case 0x2E:
+      base = '=';
+      shifted = '+';
+      break;
+    case 0x2F:
+      base = '[';
+      shifted = '{';
+      break;
+    case 0x30:
+      base = ']';
+      shifted = '}';
+      break;
+    case 0x31:
+      base = '\\';
+      shifted = '|';
+      break;
+
+    // ISO hash/tilde key (near Enter or left Shift on many UK boards)
+    case 0x32:
+      base = '#';
+      shifted = '~';
+      break;
+
+    // ; : key
+    case 0x33:
+      base = ';';
+      shifted = ':';
+      break;
+
+    // Apostrophe / quote key – layout dependent for shifted char
+    case 0x34:
+      base = '\'';
+      if (btKeyboardLayout == BT_LAYOUT_UK) {
+        shifted = '@';  // UK: Shift+' = @
+      } else {
+        shifted = '"';  // US: Shift+' = "
+      }
+      break;
+
+    // Backtick / tilde
+    case 0x35:
+      base = '`';
+      shifted = '~';
+      break;
+
+    // , < . > / ?
+    case 0x36:
+      base = ',';
+      shifted = '<';
+      break;
+    case 0x37:
+      base = '.';
+      shifted = '>';
+      break;
+    case 0x38:
+      base = '/';
+      shifted = '?';
+      break;
+
+    default:
+      break;
+  }
+
+  if (base != 0) {
+    return shift ? shifted : base;
+  }
+
+  // Dedicated handling for Delete key so Ctrl+Delete can be distinguished
+  if (key == 0x4C) {  // Delete (forward delete)
+    if (ctrl) {
+      // Ctrl+Delete -> delete word forwards (editor sees 0x16)
+      return 0x16;
+    } else {
+      // Plain Delete -> forward-delete single char (editor sees 0x7F)
+      return 0x7F;
+    }
+  }
+
+  if (base != 0) {
+    return shift ? shifted : base;
+  }
+
+  // Dedicated handling for Delete key so Ctrl+Delete can be distinguished
+  if (key == 0x4C) {  // Delete (forward delete)
+    if (ctrl) {
+      // Ctrl+Delete -> delete word forwards (editor sees 0x16)
+      return 0x16;
+    } else {
+      // Plain Delete -> forward-delete single char (editor sees 0x7F)
+      return 0x7F;
+    }
+  }
+
+  // Page Up / Page Down / Home / End
+  if (key == 0x4B) {  // Page Up
+    return 0x19;
+  }
+  if (key == 0x4E) {  // Page Down
+    return 0x1A;
+  }
+  if (key == 0x4A) {  // Home
+    if (ctrl) {
+      // Ctrl+Home -> start of document
+      return 0x1D;
+    } else {
+      // Home -> start of visual line
+      return 0x1B;
+    }
+  }
+  if (key == 0x4D) {  // End
+    if (ctrl) {
+      // Ctrl+End -> end of document
+      return 0x1E;
+    } else {
+      // End -> end of visual line
+      return 0x1C;
+    }
+  }
+
+  // Arrow keys -> internal control codes we handle elsewhere
+  // Ctrl+Left / Ctrl+Right give separate codes for word jumps
+  if (ctrl) {
+    switch (key) {
+      case 0x4F: return 0x18;  // Ctrl+Right -> word right
+      case 0x50:
+        return 0x17;  // Ctrl+Left  -> word left
+                      // Ctrl+Up / Ctrl+Down fall through to normal behaviour
+    }
+  }
+
+  switch (key) {
+    case 0x4F: return 0x14;  // right
+    case 0x50: return 0x13;  // left
+    case 0x51: return 0x12;  // down
+    case 0x52: return 0x11;  // up
+    default:
+      return 0;
+  }
+}
+
+
+
+// Notification callback for HID input reports
+void btNotifyCallback(NimBLERemoteCharacteristic *pRemoteCharacteristic,
+                      uint8_t *pData, size_t length, bool isNotify) {
+  // Accept both notifications and indications; just ignore obviously tiny packets
+  if (length < 2) {
+    return;
+  }
+
+  // Count every incoming report
+  btReportCount++;
+
+  // Normalise the incoming data to a standard 8-byte keyboard report
+  uint8_t newReport[8] = { 0 };
+  size_t copyLen = length;
+  if (copyLen > 8) copyLen = 8;
+  for (size_t i = 0; i < copyLen; ++i) {
+    newReport[i] = pData[i];
+  }
+
+  uint8_t mods = newReport[0];
+
+  // Work out whether any non-modifier key is currently down
+  bool anyDown = false;
+  for (int i = 2; i < 8; ++i) {
+    if (newReport[i] != 0) {
+      anyDown = true;
+      break;
+    }
+  }
+
+  // For each key that is present in the NEW report but was NOT present
+  // in the LAST report, generate a character and start the repeat timer.
+  for (int i = 2; i < 8; ++i) {
+    uint8_t key = newReport[i];
+    if (key == 0) continue;
+
+    bool alreadyDown = false;
+    for (int j = 2; j < 8; ++j) {
+      if (btLastReport[j] == key) {
+        alreadyDown = true;
+        break;
+      }
+    }
+    if (alreadyDown) continue;  // still held from previous report
+
+    char c = btHidKeyToAscii(key, mods);
+    if (c != 0) {
+      btQueuePushChar(c);
+
+      // Mark the start of a BT key press for auto-repeat
+      unsigned long now = millis();
+      btKeyPressStartTime = now;
+      btKeyHeld = false;
+    }
+  }
+
+  // Update "any key down" flag for BT repeat logic
+  btAnyKeyDown = anyDown;
+  if (!btAnyKeyDown) {
+    btKeyHeld = false;
+  }
+
+  // Remember this report for next time so we can detect newly pressed keys
+  for (int i = 0; i < 8; ++i) {
+    btLastReport[i] = newReport[i];
+  }
+}
+
+
+
+
+
+// Scan callback: remember first HID keyboard we see and stop scan
+class BtScanCallbacks : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice *advertisedDevice) override {
+    // HID service UUID 0x1812
+    if (advertisedDevice->isAdvertisingService(NimBLEUUID((uint16_t)0x1812))) {
+      // drop const so we can store the pointer
+      btKeyboardAdvDevice = (NimBLEAdvertisedDevice *)advertisedDevice;
+      btKeyboardName = advertisedDevice->getName().c_str();
+      NimBLEDevice::getScan()->stop();
+    }
+  }
+};
+
+// Client callbacks so we can see security / auth status
+class BtClientCallbacks : public NimBLEClientCallbacks {
+  void onAuthenticationComplete(NimBLEConnInfo &connInfo) override {
+    bool enc = connInfo.isEncrypted();
+    bool auth = connInfo.isAuthenticated();
+    bool bond = connInfo.isBonded();
+
+    btAuthDebug = "auth=";
+    btAuthDebug += auth ? "1" : "0";
+    btAuthDebug += " enc=";
+    btAuthDebug += enc ? "1" : "0";
+    btAuthDebug += " bond=";
+    btAuthDebug += bond ? "1" : "0";
+  }
+
+  void onConnect(NimBLEClient *pClient) override {
+    btAuthDebug = "connected, waiting auth";
+  }
+
+  void onDisconnect(NimBLEClient *pClient, int reason) override {
+    btAuthDebug = "disc=";
+    btAuthDebug += String(reason);
+  }
+};
+
+static BtClientCallbacks btClientCallbacks;
+
+
+void initBluetoothKeyboard() {
+  if (btInitDone) return;
+
+  NimBLEDevice::init("Cardputer Journal");
+
+  // Enable bonding + LE secure connections (Just Works style, no MITM)
+  // bonding = true, mitm = false, sc = true
+  NimBLEDevice::setSecurityAuth(true, false, true);
+
+  // (Optional, defaults are already "no input/output"):
+  // NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+
+  btInitDone = true;
+}
+
+// Start a short active scan for HID keyboards
+void btKeyboardStartScan() {
+  if (!btInitDone) {
+    initBluetoothKeyboard();
+  }
+
+  btKeyboardAdvDevice = nullptr;
+  btKeyboardConnected = false;
+  btKeyboardReportChar = nullptr;
+  btKeyboardLastError = "";
+  btKeyboardName = "";
+  btScanDeviceCount = 0;
+  btSetupState = BT_STATE_SCANNING;
+
+  NimBLEScan *scan = NimBLEDevice::getScan();
+  scan->setActiveScan(true);
+  scan->setInterval(45);
+  scan->setWindow(15);
+
+  // Blocking scan for up to 15 seconds
+  NimBLEScanResults results = scan->getResults(15000, false);
+
+  const int count = results.getCount();
+  if (count <= 0) {
+    btSetupState = BT_STATE_IDLE;
+    btKeyboardEnabled = false;
+    btKeyboardLastError = "No devices found";
+    showStatusMessage("No BT devices found", 2000);
+    return;
+  }
+
+  const NimBLEUUID hidUuid((uint16_t)0x1812);
+  const NimBLEAdvertisedDevice *found = nullptr;
+
+  for (int i = 0; i < count && btScanDeviceCount < BT_MAX_SCAN_DEVICES; ++i) {
+    const NimBLEAdvertisedDevice *dev = results.getDevice(i);
+    if (!dev) continue;
+
+    bool isHid = dev->isAdvertisingService(hidUuid);
+    String name = dev->getName().c_str();
+    if (name.length() == 0) {
+      // Fall back to MAC address if the device has no name
+      name = dev->getAddress().toString().c_str();
+    }
+
+    btScanDeviceNames[btScanDeviceCount] = name;
+    btScanDeviceIsHid[btScanDeviceCount] = isHid;
+    btScanDeviceCount++;
+
+    // Remember the first HID device we see for auto-connect
+    if (!found && isHid) {
+      found = dev;
+    }
+  }
+
+  if (!found) {
+    btSetupState = BT_STATE_IDLE;
+    btKeyboardEnabled = false;
+    btKeyboardLastError = "No HID keyboard";
+    showStatusMessage("No HID keyboard found", 2000);
+    return;
+  }
+
+  btKeyboardAdvDevice = (NimBLEAdvertisedDevice *)found;
+  btKeyboardName = found->getName().c_str();
+
+  if (btKeyboardConnect()) {
+    String msg = "BT keyboard: ";
+    if (btKeyboardName.length()) {
+      msg += btKeyboardName;
+    } else {
+      msg += "connected";
+    }
+    showStatusMessage(msg, 2000);
+  } else {
+    String msg = "BT keyboard error: " + btKeyboardLastError;
+    showStatusMessage(msg, 2000);
+    btKeyboardEnabled = false;
+  }
+}
+
+
+
+
+
+// Connect to the last advertised HID keyboard, subscribe to reports
+bool btKeyboardConnect() {
+  if (!btKeyboardAdvDevice) {
+    btKeyboardLastError = "No keyboard found";
+    btSetupState = BT_STATE_IDLE;
+    return false;
+  }
+
+  btKeyboardClient = NimBLEDevice::createClient();
+  btKeyboardClient->setClientCallbacks(&btClientCallbacks, false);
+
+  // Reset debug counters for this connection attempt
+  btReportCount = 0;
+  btAuthDebug = "";
+
+  if (!btKeyboardClient->connect(btKeyboardAdvDevice)) {
+    btKeyboardLastError = "Connect failed";
+    btKeyboardClient = nullptr;
+    btSetupState = BT_STATE_IDLE;
+    return false;
+  }
+
+  // Run the security / bonding handshake (required by many keyboards)
+  if (!btKeyboardClient->secureConnection()) {
+    btKeyboardLastError = "Secure connect failed";
+    btKeyboardClient->disconnect();
+    btKeyboardClient = nullptr;
+    btSetupState = BT_STATE_IDLE;
+    return false;
+  }
+
+  NimBLERemoteService *hidService = btKeyboardClient->getService(NimBLEUUID((uint16_t)0x1812));
+  if (!hidService) {
+    btKeyboardLastError = "No HID service";
+    btKeyboardClient->disconnect();
+    btKeyboardClient = nullptr;
+    btSetupState = BT_STATE_IDLE;
+    return false;
+  }
+
+  NimBLERemoteCharacteristic *reportChar = nullptr;
+
+  // 1) Try the standard HID Report characteristic first (0x2A4D)
+  NimBLERemoteCharacteristic *stdReport =
+    hidService->getCharacteristic(NimBLEUUID((uint16_t)0x2A4D));
+  if (stdReport && (stdReport->canNotify() || stdReport->canIndicate())) {
+    reportChar = stdReport;
+  }
+
+  // 2) Try Boot Keyboard Input Report (0x2A22), used by many keyboards
+  if (!reportChar) {
+    NimBLERemoteCharacteristic *bootReport =
+      hidService->getCharacteristic(NimBLEUUID((uint16_t)0x2A22));
+    if (bootReport && (bootReport->canNotify() || bootReport->canIndicate())) {
+      reportChar = bootReport;
+    }
+  }
+
+  // 3) Fallback: pick the first characteristic in the HID service that can notify or indicate
+  if (!reportChar) {
+    const std::vector<NimBLERemoteCharacteristic *> &chars = hidService->getCharacteristics(true);
+    for (auto *chr : chars) {
+      if (chr && (chr->canNotify() || chr->canIndicate())) {
+        reportChar = chr;
+        break;
+      }
+    }
+  }
+
+  if (!reportChar) {
+    btKeyboardLastError = "No notifiable report";
+    btKeyboardClient->disconnect();
+    btKeyboardClient = nullptr;
+    btSetupState = BT_STATE_IDLE;
+    return false;
+  }
+
+  btKeyboardReportChar = reportChar;
+
+  // Subscribe to all notifiable / indicatable characteristics in the HID service.
+  // Some keyboards use a different report characteristic for key input, so we
+  // just listen to everything that can notify/indicate.
+  int subs = 0;
+  const std::vector<NimBLERemoteCharacteristic *> &allChars = hidService->getCharacteristics(true);
+  for (auto *chr : allChars) {
+    if (!chr) continue;
+    if (!(chr->canNotify() || chr->canIndicate())) continue;
+
+    bool notify = chr->canNotify();
+    if (chr->subscribe(notify, btNotifyCallback)) {
+      subs++;
+    }
+  }
+
+  if (subs == 0) {
+    btKeyboardLastError = "Subscribe failed";
+    btKeyboardClient->disconnect();
+    btKeyboardClient = nullptr;
+    btKeyboardReportChar = nullptr;
+    btSetupState = BT_STATE_IDLE;
+    return false;
+  }
+
+  btKeyboardConnected = true;
+  btKeyboardLastError = "";
+  btSetupState = BT_STATE_CONNECTED;
+  btKeyboardEnabled = true;
+  return true;
+}
+
+
+
+
+void btKeyboardDisconnect() {
+  if (btKeyboardClient) {
+    if (btKeyboardClient->isConnected()) {
+      btKeyboardClient->disconnect();
+    }
+    btKeyboardClient = nullptr;
+  }
+  btKeyboardConnected = false;
+  btKeyboardReportChar = nullptr;
+  btKeyboardAdvDevice = nullptr;
+  btKeyboardEnabled = false;
+  btSetupState = BT_STATE_IDLE;
+
+  // Clear BT repeat state
+  btAnyKeyDown = false;
+  btKeyHeld = false;
+}
+
+
+
+// Poll the BLE stack for connection progress. Call frequently from loop().
+void btKeyboardPollConnection() {
+  if (!btKeyboardEnabled) return;
+  if (!btKeyboardConnected) return;
+
+  // If link has dropped, clean up state and show a message
+  if (btKeyboardClient && !btKeyboardClient->isConnected()) {
+    btKeyboardDisconnect();
+    btKeyboardLastError = "BT keyboard disconnected";
+    showStatusMessage("BT keyboard disconnected", 2000);
+  }
+}
+
+// Consume characters from the BT queue and feed them into the app
+void handleBluetoothInput() {
+  if (!btKeyboardEnabled) {
+    return;
+  }
+
+  btKeyboardPollConnection();
+
+  if (!btKeyboardConnected) {
+    return;
+  }
+
+  char c;
+  bool any = false;
+
+  while (btQueuePopChar(c)) {
+    any = true;
+
+    unsigned long now = millis();
+    lastKeyPressTime = now;
+    savedAfterIdle = false;
+
+    if (appMode == MODE_EDITOR) {
+      if (c == '\b') {
+        backspaceChar();
+        setLastAction(ACTION_BACKSPACE, 0);
+      } else if (c == '\n') {
+        insertNewline();
+        setLastAction(ACTION_INSERT_CHAR, '\n');
+      } else if (c == '\t') {
+        insertTab();
+        setLastAction(ACTION_INSERT_CHAR, '\t');
+      } else if (c == 0x11) {  // up arrow
+        moveCursorUp();
+        setLastAction(ACTION_MOVE_UP, 0);
+      } else if (c == 0x12) {  // down arrow
+        moveCursorDown();
+        setLastAction(ACTION_MOVE_DOWN, 0);
+      } else if (c == 0x13) {  // left arrow
+        moveCursorLeft();
+        setLastAction(ACTION_MOVE_LEFT, 0);
+      } else if (c == 0x14) {  // right arrow
+        moveCursorRight();
+        setLastAction(ACTION_MOVE_RIGHT, 0);
+      } else if (c == 0x15) {  // Ctrl+Backspace: delete previous word
+        deleteWordBackwards();
+        setLastAction(ACTION_DELETE_WORD_BACK, 0);
+      } else if (c == 0x16) {  // Ctrl+Delete: delete next word
+        deleteWordForwards();
+        setLastAction(ACTION_DELETE_WORD_FORWARD, 0);
+      } else if (c == 0x17) {  // Ctrl+Left: move by word left
+        moveCursorWordLeft();
+        setLastAction(ACTION_WORD_LEFT, 0);
+      } else if (c == 0x18) {  // Ctrl+Right: move by word right
+        moveCursorWordRight();
+        setLastAction(ACTION_WORD_RIGHT, 0);
+      } else if (c == 0x19) {  // Page Up
+        scrollPageUp();
+        setLastAction(ACTION_PAGE_UP, 0);
+      } else if (c == 0x1A) {  // Page Down
+        scrollPageDown();
+        setLastAction(ACTION_PAGE_DOWN, 0);
+      } else if (c == 0x1B) {  // Home: start of visual line
+        moveCursorHome();
+        setLastAction(ACTION_HOME, 0);
+      } else if (c == 0x1C) {  // End: end of visual line
+        moveCursorEnd();
+        setLastAction(ACTION_END, 0);
+      } else if (c == 0x1D) {  // Ctrl+Home: start of document
+        moveCursorDocHome();
+        setLastAction(ACTION_DOC_HOME, 0);
+      } else if (c == 0x1E) {  // Ctrl+End: end of document
+        moveCursorDocEnd();
+        setLastAction(ACTION_DOC_END, 0);
+      } else if (c == 0x7F) {  // Delete key: forward-delete char
+        deleteForwardChar();
+        setLastAction(ACTION_DELETE_FORWARD, 0);
+      } else {
+        insertChar(c);
+        setLastAction(ACTION_INSERT_CHAR, c);
+      }
+      needsRedraw = true;
+
+    } else if (appMode == MODE_MENU) {
+      // Basic menu navigation with BT keyboard
+      if (c == '\n') {
+        menuSelect();
+      } else if (c == '\b') {
+        menuBack();
+      } else if (c == 0x11) {
+        menuMoveUp();
+        needsRedraw = true;
+      } else if (c == 0x12) {
+        menuMoveDown();
+        needsRedraw = true;
+      }
+    }
+  }
+
+  if (any) {
+    needsRedraw = true;
+  }
+}
+
+// ---------- Bluetooth keyboard setup UI (pairing screen) ----------
+
+void openBluetoothKeyboardSetup() {
+  currentMenu = MENU_SETTINGS_BT;
+  // Reflect current connection state in the UI
+  if (btKeyboardConnected) {
+    btSetupState = BT_STATE_CONNECTED;
+  } else if (btKeyboardEnabled) {
+    btSetupState = BT_STATE_SCANNING;
+  } else {
+    btSetupState = BT_STATE_IDLE;
+  }
+  needsRedraw = true;
+}
+
+void handleBluetoothKeyboardSetupKeys(const Keyboard_Class::KeysState &ks) {
+  // Back / delete: return to Sync & connectivity menu
+  if (ks.del) {
+    openMenu(MENU_SETTINGS_SYNC);
+    needsRedraw = true;
+    return;
+  }
+
+  // Opt key: toggle layout (US <-> UK)
+  if (ks.opt) {
+    if (btKeyboardLayout == BT_LAYOUT_US) {
+      btKeyboardLayout = BT_LAYOUT_UK;
+      showStatusMessage("BT layout: UK", 1500);
+    } else {
+      btKeyboardLayout = BT_LAYOUT_US;
+      showStatusMessage("BT layout: US", 1500);
+    }
+    needsRedraw = true;
+    return;
+  }
+
+
+
+  // Connected: Enter disconnects
+  if (btKeyboardConnected) {
+    if (ks.enter) {
+      btKeyboardDisconnect();
+      showStatusMessage("BT keyboard: disconnected", 2000);
+      needsRedraw = true;
+    }
+    return;
+  }
+
+  // Not connected yet
+  if (btSetupState == BT_STATE_IDLE) {
+    // Enter from idle: start a scan + auto-connect
+    if (ks.enter) {
+      btKeyboardEnabled = true;
+      btKeyboardLastError = "";
+      btKeyboardName = "";
+      btSetupState = BT_STATE_SCANNING;
+      showStatusMessage("Scanning for keyboards...", 20000);
+      drawBluetoothKeyboardSetup();  // update UI before blocking scan
+      btKeyboardStartScan();
+      needsRedraw = true;
+    }
+    return;
+  }
+
+
+  if (btSetupState == BT_STATE_SCANNING) {
+    // While scanning, Enter cancels
+    if (ks.enter) {
+      NimBLEScan *scan = NimBLEDevice::getScan();
+      scan->stop();
+      btSetupState = BT_STATE_IDLE;
+      btKeyboardEnabled = false;
+      showStatusMessage("BT scan cancelled", 1500);
+      needsRedraw = true;
+    }
+    return;
+  }
+}
+
+void drawBluetoothKeyboardSetup() {
+  M5Cardputer.Display.startWrite();
+  M5Cardputer.Display.fillScreen(BLACK);
+
+  int screenW = M5Cardputer.Display.width();
+  int startY = topBarHeight;
+
+  String title = "Bluetooth keyboard";
+  M5Cardputer.Display.fillRect(0, 0, screenW, topBarHeight, WHITE);
+  int textY = (topBarHeight - lineHeight) / 2;
+  if (textY < 0) textY = 0;
+
+  M5Cardputer.Display.setTextColor(BLACK, WHITE);
+  M5Cardputer.Display.setCursor(3, textY);
+  M5Cardputer.Display.print(title);
+
+  M5Cardputer.Display.setTextColor(editorFgColor, editorBgColor);
+
+  int y = startY;
+
+  if (btKeyboardConnected) {
+    // Show current connection
+    M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+    M5Cardputer.Display.setCursor(3, y);
+    String label = "Connected to: ";
+    if (btKeyboardName.length()) {
+      label += btKeyboardName;
+    } else {
+      label += "(unnamed device)";
+    }
+    M5Cardputer.Display.print(label);
+    y += lineHeight;
+
+    // Show security / auth status
+    M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+    M5Cardputer.Display.setCursor(3, y);
+    if (btAuthDebug.length() > 0) {
+      M5Cardputer.Display.print("Sec: " + btAuthDebug);
+    } else {
+      M5Cardputer.Display.print("Sec: (no data)");
+    }
+    y += lineHeight;
+
+    // Show how many HID reports we've seen
+    M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+    M5Cardputer.Display.setCursor(3, y);
+    M5Cardputer.Display.print("Reports: " + String(btReportCount));
+    y += lineHeight;
+
+    // Layout info
+    M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+    M5Cardputer.Display.setCursor(3, y);
+    String layoutLabel = "Layout: ";
+    layoutLabel += (btKeyboardLayout == BT_LAYOUT_UK) ? "UK" : "US";
+    layoutLabel += "  (Opt to change)";
+    M5Cardputer.Display.print(layoutLabel);
+    y += lineHeight;
+
+    // Hint for controls
+    M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+    M5Cardputer.Display.setCursor(3, y);
+    M5Cardputer.Display.print("Enter: disconnect   Back: exit");
+    y += lineHeight;
+
+  } else if (btSetupState == BT_STATE_SCANNING) {
+    // Scanning state
+    M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+    M5Cardputer.Display.setCursor(3, y);
+    M5Cardputer.Display.print("Scanning for keyboards...");
+    y += lineHeight;
+
+    M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+    M5Cardputer.Display.setCursor(3, y);
+    M5Cardputer.Display.print("Enter: cancel        Back: exit");
+    y += lineHeight;
+
+  } else {
+    // Idle / not connected
+    M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+    M5Cardputer.Display.setCursor(3, y);
+    if (btKeyboardLastError.length() > 0) {
+      M5Cardputer.Display.print("Last error: " + btKeyboardLastError);
+    } else {
+      M5Cardputer.Display.print("No BT keyboard connected.");
+    }
+    y += lineHeight;
+
+    if (btScanDeviceCount > 0) {
+      M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+      M5Cardputer.Display.setCursor(3, y);
+      M5Cardputer.Display.print("Last scan:");
+      y += lineHeight;
+
+      int showCount = btScanDeviceCount;
+      if (showCount > 5) showCount = 5;  // don’t overflow the screen
+      for (int i = 0; i < showCount; ++i) {
+        M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+        M5Cardputer.Display.setCursor(3, y);
+        String devLabel = btScanDeviceNames[i];
+        bool looksLikeMac = devLabel.indexOf(':') >= 0;  // crude check
+
+        String row = String(i + 1) + ". ";
+        if (looksLikeMac) {
+          row += "Unknown device (" + devLabel + ")";
+        } else {
+          row += devLabel;
+        }
+        if (btScanDeviceIsHid[i]) {
+          row += " [HID]";
+        }
+        M5Cardputer.Display.print(row);
+
+        M5Cardputer.Display.print(row);
+        y += lineHeight;
+      }
+    }
+
+    // Layout info
+    M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+    M5Cardputer.Display.setCursor(3, y);
+    String layoutLabel = "Layout: ";
+    layoutLabel += (btKeyboardLayout == BT_LAYOUT_UK) ? "UK" : "US";
+    layoutLabel += "  (Opt to change)";
+    M5Cardputer.Display.print(layoutLabel);
+    y += lineHeight;
+
+    // Controls hint
+    M5Cardputer.Display.fillRect(0, y, screenW, lineHeight, editorBgColor);
+    M5Cardputer.Display.setCursor(3, y);
+    M5Cardputer.Display.print("Enter: scan & pair   Back: exit");
+    y += lineHeight;
+  }
+
+
+  // Status message at the bottom, same style as WiFi setup
+  if (statusMessageUntil > millis() && statusMessage.length() > 0) {
+    int by = M5Cardputer.Display.height() - lineHeight;
+    M5Cardputer.Display.fillRect(0, by, screenW, lineHeight, editorBgColor);
+    M5Cardputer.Display.setTextColor(editorFgColor, editorBgColor);
+    M5Cardputer.Display.setCursor(0, by);
+    M5Cardputer.Display.print(statusMessage);
+  }
+
+  M5Cardputer.Display.endWrite();
+}
+
 
 // ---------- WiFi setup (scan + connect) ----------
 
@@ -2171,11 +3224,11 @@ static bool renameDocumentEntry(DocumentEntry *entries, int count, int &selected
   int slashRel = rel.lastIndexOf('/');
   String relFolder = "";
   if (slashRel >= 0) {
-    relFolder = rel.substring(0, slashRel);   // e.g. "daily"
+    relFolder = rel.substring(0, slashRel);  // e.g. "daily"
   }
 
   String newName = oldName;
-  bool renaming  = true;
+  bool renaming = true;
   bool confirmed = false;
 
   while (renaming) {
@@ -2217,7 +3270,7 @@ static bool renameDocumentEntry(DocumentEntry *entries, int count, int &selected
       // Confirm with ENTER
       if (ks.enter) {
         confirmed = true;
-        renaming  = false;
+        renaming = false;
         break;
       }
 
@@ -2233,7 +3286,7 @@ static bool renameDocumentEntry(DocumentEntry *entries, int count, int &selected
         // Cancel with ` or ESC
         if (c == '`' || c == 27) {
           confirmed = false;
-          renaming  = false;
+          renaming = false;
           break;
         }
         if (c == '\r' || c == '\n') continue;
@@ -2989,6 +4042,16 @@ void handleKeyboard() {
     return;
   }
 
+  if (appMode == MODE_MENU && currentMenu == MENU_SETTINGS_ABOUT) {
+    handleAboutScreenKeys(ks);
+    return;
+  }
+
+  if (appMode == MODE_MENU && currentMenu == MENU_SETTINGS_BT) {
+    handleBluetoothKeyboardSetupKeys(ks);
+    return;
+  }
+
   if (appMode == MODE_MENU && currentMenu == MENU_SETTINGS_WIFI) {
     handleWiFiSetupKeys(ks);
     return;
@@ -3183,6 +4246,33 @@ void deleteWordBackwards() {
   }
 }
 
+void deleteWordForwards() {
+  cursorIndex = clampCursorIndex(cursorIndex);
+  size_t len = textBuffer.length();
+  if (cursorIndex >= len) return;
+
+  size_t i = cursorIndex;
+
+  // Skip initial whitespace
+  while (i < len && (textBuffer[i] == ' ' || textBuffer[i] == '\t' || textBuffer[i] == '\n')) {
+    i++;
+  }
+
+  // Skip the next word
+  while (i < len && !(textBuffer[i] == ' ' || textBuffer[i] == '\t' || textBuffer[i] == '\n')) {
+    i++;
+  }
+
+  if (i > cursorIndex) {
+    textBuffer.remove(cursorIndex, i - cursorIndex);
+    bufferDirty = true;
+    rebuildLayout();
+    ensureCursorVisible();
+    needsRedraw = true;
+  }
+}
+
+
 // ---------- Cursor movement ----------
 
 void moveCursorLeft() {
@@ -3296,6 +4386,65 @@ void moveCursorWordRight() {
   ensureCursorVisible();
   needsRedraw = true;
 }
+
+void moveCursorHome() {
+  if (visualLines.empty()) return;
+
+  int line, col;
+  computeCursorLineCol(line, col);
+
+  if (line < 0 || line >= (int)visualLines.size()) return;
+
+  VisualLine &vl = visualLines[line];
+  cursorIndex = vl.start;
+  cursorIndex = clampCursorIndex(cursorIndex);
+
+  computeCursorLineCol(line, col);
+  preferredCol = col;
+  ensureCursorVisible();
+  needsRedraw = true;
+}
+
+void moveCursorEnd() {
+  if (visualLines.empty()) return;
+
+  int line, col;
+  computeCursorLineCol(line, col);
+
+  if (line < 0 || line >= (int)visualLines.size()) return;
+
+  VisualLine &vl = visualLines[line];
+  cursorIndex = vl.end;
+  cursorIndex = clampCursorIndex(cursorIndex);
+
+  computeCursorLineCol(line, col);
+  preferredCol = col;
+  ensureCursorVisible();
+  needsRedraw = true;
+}
+
+void moveCursorDocHome() {
+  cursorIndex = 0;
+  cursorIndex = clampCursorIndex(cursorIndex);
+
+  int line, col;
+  computeCursorLineCol(line, col);
+  preferredCol = col;
+  ensureCursorVisible();
+  needsRedraw = true;
+}
+
+void moveCursorDocEnd() {
+  cursorIndex = textBuffer.length();
+  cursorIndex = clampCursorIndex(cursorIndex);
+
+  int line, col;
+  computeCursorLineCol(line, col);
+  preferredCol = col;
+  ensureCursorVisible();
+  needsRedraw = true;
+}
+
 
 void scrollPageUp() {
   if (visualLines.empty()) return;
@@ -3603,6 +4752,7 @@ void performLastAction() {
     case ACTION_BACKSPACE: backspaceChar(); break;
     case ACTION_DELETE_FORWARD: deleteForwardChar(); break;
     case ACTION_DELETE_WORD_BACK: deleteWordBackwards(); break;
+    case ACTION_DELETE_WORD_FORWARD: deleteWordForwards(); break;
     case ACTION_MOVE_LEFT: moveCursorLeft(); break;
     case ACTION_MOVE_RIGHT: moveCursorRight(); break;
     case ACTION_MOVE_UP: moveCursorUp(); break;
@@ -3611,6 +4761,10 @@ void performLastAction() {
     case ACTION_WORD_RIGHT: moveCursorWordRight(); break;
     case ACTION_PAGE_UP: scrollPageUp(); break;
     case ACTION_PAGE_DOWN: scrollPageDown(); break;
+    case ACTION_HOME: moveCursorHome(); break;
+    case ACTION_END: moveCursorEnd(); break;
+    case ACTION_DOC_HOME: moveCursorDocHome(); break;
+    case ACTION_DOC_END: moveCursorDocEnd(); break;
     default: break;
   }
 
@@ -3694,6 +4848,36 @@ void handleKeyRepeat() {
   }
 }
 
+void handleBtKeyRepeat() {
+  if (appMode != MODE_EDITOR) return;
+  if (!haveLastAction) return;
+
+  if (!btKeyboardEnabled || !btKeyboardConnected) {
+    btKeyHeld = false;
+    return;
+  }
+
+  if (!btAnyKeyDown) {
+    btKeyHeld = false;
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (!btKeyHeld) {
+    if (now - btKeyPressStartTime >= KEY_REPEAT_DELAY_MS) {
+      performLastAction();
+      btKeyHeld = true;
+      btLastKeyActionTime = now;
+    }
+  } else {
+    if (now - btLastKeyActionTime >= KEY_REPEAT_RATE_MS) {
+      performLastAction();
+      btLastKeyActionTime = now;
+    }
+  }
+}
+
 
 // ---------- Menu helpers ----------
 
@@ -3710,7 +4894,7 @@ int getMenuItemCount(MenuId menu) {
     case MENU_AUDIO:
       return 2;
     case MENU_SETTINGS:
-      return 5;
+      return 6;
     case MENU_SETTINGS_STORAGE:
       return 5;
     case MENU_SETTINGS_EDITOR:
@@ -3718,7 +4902,7 @@ int getMenuItemCount(MenuId menu) {
     case MENU_SETTINGS_APPEARANCE:
       return 1;
     case MENU_SETTINGS_SYNC:
-      return 3;
+      return 4;
     default:
       return 0;
   }
@@ -3772,8 +4956,10 @@ String getMenuItemLabel(MenuId menu, int index) {
         case 2: return "Editor behaviour";
         case 3: return "Appearance";
         case 4: return "Date & time";
+        case 5: return "About Tiny Journal";  // <--- new
       }
       break;
+
 
     case MENU_SETTINGS_EDITOR:
       switch (index) {
@@ -3828,6 +5014,18 @@ String getMenuItemLabel(MenuId menu, int index) {
         case 0: return "Sync now";
         case 1: return "WiFi setup";
         case 2: return "Sync time via WiFi";
+        case 3:
+          if (!btKeyboardEnabled) {
+            return "Bluetooth keyboard: OFF";
+          } else if (btKeyboardConnected) {
+            String label = "Bluetooth keyboard: ON";
+            if (btKeyboardName.length()) {
+              label += " (" + btKeyboardName + ")";
+            }
+            return label;
+          } else {
+            return "Bluetooth keyboard: ON (searching...)";
+          }
       }
       break;
 
@@ -3850,10 +5048,13 @@ MenuId getMenuParent(MenuId menu) {
     case MENU_SETTINGS_APPEARANCE: return MENU_SETTINGS;
     case MENU_SETTINGS_SYNC: return MENU_SETTINGS;
     case MENU_SETTINGS_DATETIME: return MENU_SETTINGS;
+    case MENU_SETTINGS_BT: return MENU_SETTINGS_SYNC;
     case MENU_SETTINGS_WIFI: return MENU_SETTINGS_SYNC;
+    case MENU_SETTINGS_ABOUT: return MENU_SETTINGS;
     default: return MENU_NONE;
   }
 }
+
 
 
 void openMenu(MenuId menu) {
@@ -3988,6 +5189,9 @@ void menuSelect() {
         case 4:
           openDateTimeEditor();
           break;
+        case 5:
+          openMenu(MENU_SETTINGS_ABOUT);
+          break;
       }
       break;
 
@@ -4086,8 +5290,12 @@ void menuSelect() {
         case 2:
           runTimeSync();
           break;
+        case 3:
+          openBluetoothKeyboardSetup();
+          break;
       }
       break;
+
 
     default:
       break;
@@ -4174,6 +5382,15 @@ void handleDateTimeEditorKeys(const Keyboard_Class::KeysState &ks) {
   }
 }
 
+void handleAboutScreenKeys(const Keyboard_Class::KeysState &ks) {
+  // Backspace / Del or Enter -> return to Settings menu
+  if (ks.del || ks.enter) {
+    openMenu(MENU_SETTINGS);
+    needsRedraw = true;
+    return;
+  }
+}
+
 void drawDateTimeEditor() {
   M5Cardputer.Display.startWrite();
   M5Cardputer.Display.fillScreen(BLACK);
@@ -4245,6 +5462,94 @@ void drawDateTimeEditor() {
     M5Cardputer.Display.setCursor(0, by);
     M5Cardputer.Display.print(statusMessage);
   }
+
+  M5Cardputer.Display.endWrite();
+}
+
+void drawAboutScreen() {
+  M5Cardputer.Display.startWrite();
+  M5Cardputer.Display.fillScreen(BLACK);
+
+  int screenW = M5Cardputer.Display.width();
+
+  // Title bar
+  String title = "About Tiny Journal";
+  M5Cardputer.Display.fillRect(0, 0, screenW, topBarHeight, WHITE);
+  int textY = (topBarHeight - lineHeight) / 2;
+  if (textY < 0) textY = 0;
+
+  M5Cardputer.Display.setTextColor(BLACK, WHITE);
+  M5Cardputer.Display.setCursor(3, textY);
+  M5Cardputer.Display.print(title);
+
+  // Body text
+  int y = topBarHeight;
+  M5Cardputer.Display.setTextColor(editorFgColor, editorBgColor);
+
+  // Intro
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Tiny Journal 2025.11.2");
+  y += lineHeight;
+
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Author: JoeJee90 (GitHub)");
+  y += lineHeight;
+
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Plain-text journal for");
+  y += lineHeight;
+
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("M5Stack Cardputer.");
+  y += lineHeight;
+
+  // Native keyboard
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Native keyboard:");
+  y += lineHeight;
+
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Fn+Esc - editor/menu");
+  y += lineHeight;
+
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Opt+Tab - audio note");
+  y += lineHeight;
+
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Fn+arrows - move cursor");
+  y += lineHeight;
+
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Opt+arrows - jump cursor");
+  y += lineHeight;
+
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Opt+Del - delete word");
+  y += lineHeight;
+
+  // Bluetooth keyboard
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Bluetooth keyboard:");
+  y += lineHeight;
+
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Arrows - move cursor");
+  y += lineHeight;
+
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Ctrl+arrows - jump word");
+  y += lineHeight;
+
+  M5Cardputer.Display.setCursor(3, y);
+  M5Cardputer.Display.print("Ctrl+Back/Del - del word");
+  y += lineHeight;
+
+  // Bottom hint
+  int bottomY = M5Cardputer.Display.height() - lineHeight;
+  M5Cardputer.Display.fillRect(0, bottomY, screenW, lineHeight, editorBgColor);
+  M5Cardputer.Display.setCursor(0, bottomY);
+  M5Cardputer.Display.print("Backspace or Enter: back");
 
   M5Cardputer.Display.endWrite();
 }
@@ -4488,10 +5793,19 @@ void drawMenu() {
     drawDateTimeEditor();
     return;
   }
+  if (currentMenu == MENU_SETTINGS_ABOUT) {
+    drawAboutScreen();
+    return;
+  }
+  if (currentMenu == MENU_SETTINGS_BT) {
+    drawBluetoothKeyboardSetup();
+    return;
+  }
   if (currentMenu == MENU_SETTINGS_WIFI) {
     drawWiFiSetup();
     return;
   }
+
 
   M5Cardputer.Display.startWrite();
   M5Cardputer.Display.fillScreen(BLACK);
